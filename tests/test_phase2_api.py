@@ -10,6 +10,8 @@ from pathlib import Path
 import pikepdf
 import pytest
 from fastapi.testclient import TestClient
+from fontTools.cffLib import CFFFontSet
+from fontTools.ttLib import TTFont
 
 from markdown2pdf import ingest
 from markdown2pdf.converter import convert_runbook_dir
@@ -437,3 +439,89 @@ revised_at: "2026-12-05"
 
     after_dirs = {p.name for p in tmp_root.glob("md2pdf-*")}
     assert after_dirs == before_dirs
+
+
+def test_embedded_page_fonts_are_acrobat_cid_gid_compatible() -> None:
+    """Ensure every embedded page font maps drawn codes cleanly under Adobe Acrobat rules."""
+    result = convert_runbook_dir(POC_DIR, owner_password="font-check")
+
+    with pikepdf.open(io.BytesIO(result.pdf_bytes), password="") as pdf:
+        drawn_by_font: dict[tuple[int, int], set[int]] = {}
+        fonts_by_objgen: dict[tuple[int, int], pikepdf.Dictionary] = {}
+
+        for page in pdf.pages:
+            font_map: dict[str, pikepdf.Dictionary] = {}
+            for key, font_obj in page.Resources.get("/Font", {}).items():
+                if isinstance(font_obj, pikepdf.Dictionary):
+                    font_map[str(key)] = font_obj
+                    fonts_by_objgen[font_obj.objgen] = font_obj
+
+            cur_font: pikepdf.Dictionary | None = None
+            for operands, op in pikepdf.parse_content_stream(page):
+                op_name = str(op)
+                if op_name == "Tf" and operands:
+                    cur_font = font_map.get(str(operands[0]))
+                elif op_name in ("Tj", "TJ") and cur_font is not None:
+                    items = operands if op_name == "Tj" else operands[0]
+                    for item in items:
+                        if isinstance(item, pikepdf.String):
+                            raw = bytes(item)
+                            for i in range(0, len(raw), 2):
+                                code = int.from_bytes(raw[i : i + 2], "big")
+                                drawn_by_font.setdefault(cur_font.objgen, set()).add(code)
+
+        assert fonts_by_objgen
+
+        for objgen, font_obj in fonts_by_objgen.items():
+            assert font_obj.get("/Subtype") == pikepdf.Name("/Type0")
+            desc = font_obj["/DescendantFonts"][0]
+            desc_subtype = desc.get("/Subtype")
+            fd = desc["/FontDescriptor"]
+            codes = drawn_by_font.get(objgen, set())
+            assert codes, f"Font {font_obj.get('/BaseFont')} has no drawn glyphs"
+
+            tu_map: dict[int, str] = {}
+            tu = font_obj.get("/ToUnicode")
+            if tu is not None:
+                tu_text = tu.read_bytes().decode("latin1", errors="ignore")
+                for m in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", tu_text):
+                    tu_map[int(m.group(1), 16)] = bytes.fromhex(m.group(2)).decode(
+                        "utf-16-be", errors="replace"
+                    )
+
+            if desc_subtype == pikepdf.Name("/CIDFontType2"):
+                assert desc.get("/CIDToGIDMap") == pikepdf.Name("/Identity")
+                assert "/FontFile2" in fd
+                tt = TTFont(io.BytesIO(fd["/FontFile2"].read_bytes()))
+                assert "glyf" in tt
+                assert "CFF " not in tt
+                assert "fvar" not in tt
+                glyph_order = tt.getGlyphOrder()
+                glyf = tt["glyf"]
+                for gid in codes:
+                    ch = tu_map.get(gid, "")
+                    if ch.strip() == "":
+                        continue
+                    assert gid < len(glyph_order)
+                    assert glyf[glyph_order[gid]].numberOfContours != 0
+            elif desc_subtype == pikepdf.Name("/CIDFontType0"):
+                assert "/FontFile3" in fd
+                stream = fd["/FontFile3"]
+                raw_font = stream.read_bytes()
+                if stream.get("/Subtype") == pikepdf.Name("/OpenType"):
+                    cff = TTFont(io.BytesIO(raw_font))["CFF "].cff
+                else:
+                    cff = CFFFontSet()
+                    cff.decompile(io.BytesIO(raw_font), None)
+                top = cff[cff.fontNames[0]]
+                charset = top.charset
+                charstrings = top.CharStrings
+                for code in codes:
+                    ch = tu_map.get(code, "")
+                    if ch.strip() == "":
+                        continue
+                    assert code < len(charset)
+                    assert charset[code] == f"cid{code:05d}"
+                    assert len(charstrings[charset[code]].bytecode) > 1
+            else:
+                pytest.fail(f"Unexpected DescendantFont Subtype: {desc_subtype}")
