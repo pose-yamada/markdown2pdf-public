@@ -39,7 +39,13 @@ podman save localhost/markdown2pdf:dev -o /tmp/img.tar && trivy image --input /t
 
 ## コンテナビルド・実行（Podman）
 
-### ビルド
+### GitHub からのビルド済みイメージ取得（Releases / Actions / GHCR）
+
+- **GitHub Releases**（`v*` タグ公開時）: リリース資産の `markdown2pdf-<tag>-linux-amd64.tar.xz` と `.sha256` をダウンロードし、`podman load -i` で直接読み込めます。
+- **GitHub Actions Artifacts**（`main` push または Actions 画面から **Run workflow** 手動実行）: ワークフロー **Build and Distribute Container Image** の Artifacts から `markdown2pdf-<tag>-linux-amd64`（`.tar.xz` ＋ `.sha256`）をダウンロードできます。
+- **GHCR（GitHub Container Registry）**: `podman pull ghcr.io/pose-yamada/markdown2pdf-public:main`（または `:<tag>`）で取得できます。
+
+### ローカルビルド
 
 ```bash
 podman build -t markdown2pdf:dev -f Containerfile .
