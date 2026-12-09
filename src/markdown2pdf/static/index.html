@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>IT作業手順書 Markdown → FIX版PDF変換</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header class="app-header">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+          <polyline points="14 2 14 8 20 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+          <path d="M9 15l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <h1>IT作業手順書 Markdown → FIX版PDF変換</h1>
+          <p class="subtitle">Adobe Acrobat Reader 用（自動時刻入力・自由記述メモ・改変防止ロック付き）FIX版PDFを生成します</p>
+        </div>
+      </div>
+      <span class="status-pill">完全オフライン / ステートレス</span>
+    </header>
+
+    <main>
+      <nav class="tab-bar" role="tablist" aria-label="機能切り替え">
+        <button type="button" id="tab-convert" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-convert">PDF 変換</button>
+        <button type="button" id="tab-lint" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-lint">Markdown リント（整形のみ）</button>
+      </nav>
+
+      <section id="panel-convert" role="tabpanel" aria-labelledby="tab-convert">
+        <section id="dropzone" class="dropzone" tabindex="0" aria-label="手順書アップロード領域">
+          <svg class="upload-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <polyline points="17 8 12 3 7 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            <line x1="12" y1="3" x2="12" y2="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <p class="drop-title">手順書フォルダ・ZIP・複数ファイルをここにドラッグ＆ドロップ</p>
+          <p class="drop-hint">または下のボタンから選択してください（変換前に Box 復元＋自動リントを実行します）</p>
+          <div class="button-row">
+            <button type="button" id="folder-btn" class="btn btn-secondary">フォルダを選択</button>
+            <button type="button" id="file-btn" class="btn btn-secondary">ファイル / ZIP を選択</button>
+          </div>
+          <input type="file" id="folder-input" webkitdirectory multiple hidden>
+          <input type="file" id="file-input" multiple hidden>
+        </section>
+
+        <section id="preview-section" class="card hidden" aria-live="polite">
+          <div class="card-header">
+            <h2>送信前プレビュー</h2>
+            <span id="preview-mode" class="mode-badge"></span>
+          </div>
+          <div class="preview-grid">
+            <div class="preview-block">
+              <h3>検出された Markdown ファイル</h3>
+              <ul id="preview-md-list" class="file-list"></ul>
+              <p id="preview-md-warn" class="inline-warn hidden"></p>
+            </div>
+            <div class="preview-block">
+              <h3>image/ 配下の画像（<span id="preview-img-count">0</span>件）</h3>
+              <ul id="preview-img-list" class="file-list"></ul>
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" id="convert-btn" class="btn btn-primary">FIX版 PDF を生成</button>
+            <button type="button" id="clear-btn" class="btn btn-ghost">クリア</button>
+          </div>
+        </section>
+
+        <section id="loading-section" class="card loading-card hidden" aria-live="polite">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>FIX版 PDF を生成中です...</p>
+        </section>
+
+        <section id="success-section" class="card success-card hidden" aria-live="polite">
+          <div class="result-row">
+            <div>
+              <h2>PDF 生成完了</h2>
+              <p class="result-filename">ファイル名: <strong id="success-filename"></strong></p>
+            </div>
+            <div class="button-row">
+              <button type="button" id="redownload-btn" class="btn btn-success">再ダウンロード</button>
+              <button type="button" id="download-linted-md-btn" class="btn btn-secondary hidden">整形済み .md をダウンロード</button>
+            </div>
+          </div>
+          <div id="convert-lint-summary" class="lint-summary hidden">
+            <h3>自動リント・Box 復元サマリ</h3>
+            <ul id="convert-lint-fix-list" class="fix-list"></ul>
+          </div>
+        </section>
+
+        <section id="error-section" class="card error-card hidden" role="alert">
+          <h2>変換エラー</h2>
+          <p id="error-message" class="error-main"></p>
+          <ul id="error-details" class="error-details"></ul>
+        </section>
+      </section>
+
+      <section id="panel-lint" class="hidden" role="tabpanel" aria-labelledby="tab-lint">
+        <section id="lint-dropzone" class="dropzone" tabindex="0" aria-label="Markdown リント用アップロード領域">
+          <svg class="upload-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <polyline points="14 2 14 8 20 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+            <path d="M9 14l2 2 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <p class="drop-title">リント・Box 復元したい .md ファイルをここにドラッグ＆ドロップ</p>
+          <p class="drop-hint">単一の Markdown ファイルのみ（image/ フォルダは不要です）</p>
+          <div class="button-row">
+            <button type="button" id="lint-file-btn" class="btn btn-secondary">.md ファイルを選択</button>
+          </div>
+          <input type="file" id="lint-file-input" accept=".md,.markdown,text/markdown" hidden>
+        </section>
+
+        <section id="lint-file-bar" class="card hidden" aria-live="polite">
+          <div class="result-row">
+            <div>
+              <h2>選択されたファイル</h2>
+              <p class="result-filename"><strong id="lint-selected-name"></strong></p>
+            </div>
+            <div class="action-row action-row-inline">
+              <button type="button" id="lint-run-btn" class="btn btn-primary">リントを実行</button>
+              <button type="button" id="lint-clear-btn" class="btn btn-ghost">クリア</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="lint-loading-section" class="card loading-card hidden" aria-live="polite">
+          <div class="spinner" aria-hidden="true"></div>
+          <p>Markdown を検証・整形中です...</p>
+        </section>
+
+        <section id="lint-success-section" class="card success-card hidden" aria-live="polite">
+          <div class="result-row">
+            <div>
+              <h2>リント完了</h2>
+              <p id="lint-status-text" class="result-filename"></p>
+            </div>
+            <div class="button-row">
+              <button type="button" id="lint-download-btn" class="btn btn-success">整形済み .md をダウンロード</button>
+              <button type="button" id="lint-copy-btn" class="btn btn-secondary">クリップボードにコピー</button>
+            </div>
+          </div>
+          <div id="lint-fixes-box" class="lint-summary">
+            <h3>適用された整形・復元内容</h3>
+            <ul id="lint-fix-list" class="fix-list"></ul>
+          </div>
+          <div class="preview-text-wrap">
+            <label for="lint-output-preview" class="preview-label">整形済み Markdown プレビュー</label>
+            <textarea id="lint-output-preview" class="lint-preview-textarea" readonly></textarea>
+          </div>
+        </section>
+
+        <section id="lint-error-section" class="card error-card hidden" role="alert">
+          <h2>リントエラー</h2>
+          <p id="lint-error-message" class="error-main"></p>
+          <ul id="lint-error-details" class="error-details"></ul>
+        </section>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <p>
+        フォルダ構成ルール: 直下に <code>.md</code> ファイルを 1 つ配置し、参照画像は <code>image/</code> 配下へ格納してください
+        （ドット始まりの隠しファイル名不可／アップロードデータは処理後ただちに破棄されます）。
+      </p>
+    </footer>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

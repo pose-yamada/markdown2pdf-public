@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Generated artifacts & container archives
+*.pdf
+*.tar
+*.tar.gz
+*.bundle
+output/
+
+# Environment, editor & OS files
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
