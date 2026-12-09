@@ -27,3 +27,6 @@ output/
 .DS_Store
 Thumbs.db
 *.swp
+
+# Local-only design document
+DESIGN.md

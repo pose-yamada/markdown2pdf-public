@@ -17,3 +17,4 @@ build
 .env.*
 tests
 README.md
+DESIGN.md
