@@ -1,0 +1,315 @@
+name: Build and Distribute Container Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Optional image/archive tag (default: main-<short_sha>)"
+        required: false
+        default: ""
+        type: string
+      push_ghcr:
+        description: "Push image to ghcr.io"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: container-build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.image_tag }}
+          INPUT_PUSH_GHCR: ${{ inputs.push_ghcr }}
+        run: |
+          set -euo pipefail
+          raw_tag="$(printf '%s' "${INPUT_TAG:-}" | tr -d '[:space:]')"
+          if [[ -n "$raw_tag" && ! "$raw_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::Invalid image_tag: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+            exit 1
+          fi
+
+          short_sha="${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            image_tag="$GITHUB_REF_NAME"
+            is_release="true"
+            should_push_ghcr="true"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            image_tag="${raw_tag:-main-${short_sha}}"
+            is_release="false"
+            should_push_ghcr="${INPUT_PUSH_GHCR:-true}"
+          else
+            image_tag="main-${short_sha}"
+            is_release="false"
+            should_push_ghcr="true"
+          fi
+
+          archive_name="markdown2pdf-${image_tag}-linux-amd64.tar.xz"
+          ghcr_image="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          {
+            echo "image_tag=${image_tag}"
+            echo "archive_name=${archive_name}"
+            echo "ghcr_image=${ghcr_image}"
+            echo "is_release=${is_release}"
+            echo "should_push_ghcr=${should_push_ghcr}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            markdown2pdf:${{ steps.meta.outputs.image_tag }}
+            ${{ steps.meta.outputs.ghcr_image }}:${{ steps.meta.outputs.image_tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.image_tag }}
+            org.opencontainers.image.licenses=MIT
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test built container (offline + static TTF verification)
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          image="markdown2pdf:${IMAGE_TAG}"
+
+          matched_font="$(docker run --rm --network=none "$image" fc-match "Noto Sans JP")"
+          echo "fc-match Noto Sans JP: $matched_font"
+          [[ "$matched_font" == NotoSansJP-Regular.ttf* ]]
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          mkdir -p "$tmpdir/out"
+          chmod 0777 "$tmpdir/out"
+
+          docker run --rm --network=none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m \
+            -v "$PWD/samples/poc:/in:ro" \
+            -v "$tmpdir/out:/out" \
+            "$image" md2pdf /in -o /out --log-level INFO --log-format json
+
+          docker run --rm --network=none \
+            -v "$tmpdir/out:/out:ro" \
+            "$image" python3 - <<'PY'
+          import glob, io, re, pikepdf
+          from fontTools.ttLib import TTFont
+
+          pdfs = glob.glob("/out/*.pdf")
+          assert len(pdfs) == 1, f"Expected 1 PDF, got {pdfs}"
+          raw_pdf = open(pdfs[0], "rb").read()
+          assert raw_pdf.startswith(b"%PDF-")
+
+          with pikepdf.open(io.BytesIO(raw_pdf), password="") as pdf:
+              drawn = {}
+              fonts_by_objgen = {}
+              for page in pdf.pages:
+                  font_map = {}
+                  for fk, fobj in page.Resources.get("/Font", {}).items():
+                      font_map[str(fk)] = fobj
+                      fonts_by_objgen[fobj.objgen] = fobj
+                  cur = None
+                  for operands, op in pikepdf.parse_content_stream(page):
+                      s = str(op)
+                      if s == "Tf":
+                          cur = font_map.get(str(operands[0]))
+                      elif s in ("Tj", "TJ") and cur is not None:
+                          items = operands if s == "Tj" else operands[0]
+                          for item in items:
+                              if isinstance(item, pikepdf.String):
+                                  raw = bytes(item)
+                                  for i in range(0, len(raw), 2):
+                                      drawn.setdefault(cur.objgen, set()).add(
+                                          int.from_bytes(raw[i : i + 2], "big")
+                                      )
+
+              assert fonts_by_objgen, "Expected embedded fonts on pages"
+              for objgen, fobj in fonts_by_objgen.items():
+                  bf = str(fobj.get("/BaseFont"))
+                  desc = fobj["/DescendantFonts"][0]
+                  fd = desc["/FontDescriptor"]
+                  assert str(desc.get("/Subtype")) == "/CIDFontType2", bf
+                  assert str(desc.get("/CIDToGIDMap")) == "/Identity", bf
+                  assert "/FontFile2" in fd, bf
+                  tt = TTFont(io.BytesIO(fd["/FontFile2"].read_bytes()))
+                  assert "glyf" in tt and "CFF " not in tt and "fvar" not in tt, bf
+                  glyph_order = tt.getGlyphOrder()
+                  glyf = tt["glyf"]
+                  tu_text = fobj["/ToUnicode"].read_bytes().decode("latin1", errors="ignore")
+                  tu = {
+                      int(m.group(1), 16): bytes.fromhex(m.group(2)).decode(
+                          "utf-16-be", errors="replace"
+                      )
+                      for m in re.finditer(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", tu_text)
+                  }
+                  for gid in drawn.get(objgen, set()):
+                      if tu.get(gid, "").strip():
+                          assert glyf[glyph_order[gid]].numberOfContours != 0, (bf, gid)
+
+              dr_fonts = pdf.Root["/AcroForm"]["/DR"]["/Font"]
+              assert "/Helv" in dr_fonts and "/JaGothic" in dr_fonts
+              print(f"Verified PDF ({len(raw_pdf):,} bytes) with {len(fonts_by_objgen)} CIDFontType2 fonts.")
+          PY
+
+      - name: Export offline archive (.tar.xz + .sha256)
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          set -euo pipefail
+          if ! command -v xz >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y xz-utils
+          fi
+          mkdir -p dist
+          docker save "markdown2pdf:${IMAGE_TAG}" | xz -9e -T1 > "dist/${ARCHIVE_NAME}"
+          (cd dist && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256")
+          ls -lh dist/
+          cat "dist/${ARCHIVE_NAME}.sha256"
+
+      - name: Upload archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: markdown2pdf-${{ steps.meta.outputs.image_tag }}-linux-amd64
+          path: |
+            dist/*.tar.xz
+            dist/*.tar.xz.sha256
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.should_push_ghcr == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push to GitHub Container Registry
+        if: steps.meta.outputs.should_push_ghcr == 'true'
+        env:
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          docker push "${GHCR_IMAGE}:${IMAGE_TAG}"
+          if [[ "$IS_RELEASE" == "true" ]]; then
+            docker tag "${GHCR_IMAGE}:${IMAGE_TAG}" "${GHCR_IMAGE}:latest"
+            docker push "${GHCR_IMAGE}:latest"
+          elif [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+            docker tag "${GHCR_IMAGE}:${IMAGE_TAG}" "${GHCR_IMAGE}:main"
+            docker push "${GHCR_IMAGE}:main"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+        run: |
+          set -euo pipefail
+          sha_line="$(cat "dist/${ARCHIVE_NAME}.sha256")"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          cat <<EOF > "$notes_file"
+          ## オフライン搬入用コンテナアーカイブ（\`linux/amd64\`）
+
+          - アーカイブ: \`${ARCHIVE_NAME}\`
+          - SHA-256: \`${sha_line}\`
+          - GHCR イメージ: \`${GHCR_IMAGE}:${IMAGE_TAG}\`
+
+          ### 閉域サーバーでの展開・起動手順（Podman）
+          \`\`\`bash
+          # 1. チェックサム検証
+          sha256sum -c ${ARCHIVE_NAME}.sha256
+
+          # 2. Podman へ読み込み（.tar.xz を直接読み込み可能）
+          podman load -i ${ARCHIVE_NAME}
+
+          # 3. 読み取り専用 + 一時領域メモリ制限付きで起動
+          podman run -d \\
+            --name markdown2pdf \\
+            --restart=unless-stopped \\
+            --read-only \\
+            --tmpfs /tmp:rw,noexec,nosuid,size=256m \\
+            -p 8000:8000 \\
+            markdown2pdf:${IMAGE_TAG}
+          \`\`\`
+
+          ### オンライン環境から直接取得する場合（GHCR）
+          \`\`\`bash
+          podman pull ${GHCR_IMAGE}:${IMAGE_TAG}
+          \`\`\`
+          EOF
+
+          if gh release view "$IMAGE_TAG" >/dev/null 2>&1; then
+            gh release upload "$IMAGE_TAG" \
+              "dist/${ARCHIVE_NAME}" "dist/${ARCHIVE_NAME}.sha256" --clobber
+          else
+            gh release create "$IMAGE_TAG" \
+              "dist/${ARCHIVE_NAME}" "dist/${ARCHIVE_NAME}.sha256" \
+              --title "$IMAGE_TAG" \
+              --notes-file "$notes_file"
+          fi
+
+      - name: Write job summary
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+          SHOULD_PUSH_GHCR: ${{ steps.meta.outputs.should_push_ghcr }}
+          IS_RELEASE: ${{ steps.meta.outputs.is_release }}
+        run: |
+          set -euo pipefail
+          size_bytes="$(stat -c%s "dist/${ARCHIVE_NAME}")"
+          size_mb="$(awk -v b="$size_bytes" 'BEGIN{printf "%.2f", b/1000000}')"
+          sha_val="$(awk '{print $1}' "dist/${ARCHIVE_NAME}.sha256")"
+          {
+            echo "## Container Image Build Summary"
+            echo ""
+            echo "| 項目 | 値 |"
+            echo "|---|---|"
+            echo "| Image Tag | \`markdown2pdf:${IMAGE_TAG}\` |"
+            echo "| Archive | \`${ARCHIVE_NAME}\` (${size_mb} MB / ${size_bytes} bytes) |"
+            echo "| SHA-256 | \`${sha_val}\` |"
+            echo "| Release | \`${IS_RELEASE}\` |"
+            echo "| GHCR | \`${SHOULD_PUSH_GHCR}\` (\`${GHCR_IMAGE}:${IMAGE_TAG}\`) |"
+            echo ""
+            echo '```bash'
+            echo "sha256sum -c ${ARCHIVE_NAME}.sha256"
+            echo "podman load -i ${ARCHIVE_NAME}"
+            echo "podman run -d --name markdown2pdf --restart=unless-stopped --read-only --tmpfs /tmp:rw,noexec,nosuid,size=256m -p 8000:8000 markdown2pdf:${IMAGE_TAG}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
